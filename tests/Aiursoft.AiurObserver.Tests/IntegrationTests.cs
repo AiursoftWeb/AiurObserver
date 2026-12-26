@@ -807,4 +807,63 @@ public class IntegrationTests
         // Ensure the broadcast task has completed
         await broadcastTask;
     }
+
+    [TestMethod]
+    public async Task BroadcastAsync_SyncThrowDoesNotStarveOtherObserversAndAllowsReEntrantUnsubscribe()
+    {
+        var observable = new AsyncObservable<int>();
+        var syncFailure = new InvalidOperationException("sync boom");
+        var siblingReceived = 0;
+        var subHolder = new ISubscription?[1];
+
+        observable.Subscribe(_ => throw syncFailure);
+        subHolder[0] = observable.Subscribe(value =>
+        {
+            siblingReceived = value;
+            subHolder[0]?.Unsubscribe();
+            return Task.CompletedTask;
+        });
+
+        var thrown = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => observable.BroadcastAsync(7));
+        Assert.AreSame(syncFailure, thrown);
+        Assert.AreEqual(7, siblingReceived);
+        Assert.AreEqual(1, observable.GetListenerCount());
+    }
+
+    [TestMethod]
+    public async Task BroadcastSafelyAsync_IsolatesSyncAndAsyncFailures()
+    {
+        var observable = new AsyncObservable<string>();
+        var syncFailure = new InvalidOperationException("sync fail");
+        var asyncFailure = new IOException("async fail");
+        var errors = new List<Exception>();
+        var errorsLock = new object();
+        var delivered = new List<string>();
+
+        observable.Subscribe(_ => throw syncFailure);
+        observable.Subscribe(async _ =>
+        {
+            await Task.Yield();
+            throw asyncFailure;
+        });
+        observable.Subscribe(value =>
+        {
+            delivered.Add(value);
+            return Task.CompletedTask;
+        });
+
+        await observable.BroadcastSafelyAsync("hello", ex =>
+        {
+            lock (errorsLock)
+            {
+                errors.Add(ex);
+            }
+        });
+
+        Assert.HasCount(1, delivered);
+        Assert.AreEqual("hello", delivered[0]);
+        Assert.HasCount(2, errors);
+        Assert.IsTrue(errors.Contains(syncFailure));
+        Assert.IsTrue(errors.Contains(asyncFailure));
+    }
 }
