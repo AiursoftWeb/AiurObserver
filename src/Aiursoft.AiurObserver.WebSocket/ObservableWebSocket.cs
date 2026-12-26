@@ -6,6 +6,10 @@ namespace Aiursoft.AiurObserver.WebSocket;
 
 public class ObservableWebSocket : AsyncObservable<string>, IConsumer<string>
 {
+    public const int DefaultMaxMessageSize = 4 * 1024 * 1024;
+    private const int ReceiveChunkSize = 4 * 1024;
+    private const int MaxRetainedBufferCapacity = 64 * 1024;
+
     private volatile bool _dropped;
     private readonly System.Net.WebSockets.WebSocket _ws;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
@@ -54,31 +58,65 @@ public class ObservableWebSocket : AsyncObservable<string>, IConsumer<string>
     }
 
     // ReSharper disable once UnusedMember.Global
-    public async Task Listen(CancellationToken token = default)
+    public Task Listen(CancellationToken token = default) => Listen(DefaultMaxMessageSize, token);
+
+    // ReSharper disable once UnusedMember.Global
+    public async Task Listen(int maxMessageSize, CancellationToken token = default)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxMessageSize);
+
+        var receiveBuffer = new byte[ReceiveChunkSize];
+        var receiveSegment = new ArraySegment<byte>(receiveBuffer);
+        var messageStream = new MemoryStream();
+        var closedCleanly = false;
+
         try
         {
             while (true)
             {
-                var messageBuffer = new List<byte>();
+                messageStream.SetLength(0);
+                long totalFrameBytes = 0;
                 WebSocketReceiveResult message;
 
                 do
                 {
-                    var buffer = new ArraySegment<byte>(new byte[4 * 1024]);
-                    message = await _ws.ReceiveAsync(buffer, token);
+                    message = await _ws.ReceiveAsync(receiveSegment, token);
 
                     switch (message.MessageType)
                     {
                         case WebSocketMessageType.Text:
-                            messageBuffer.AddRange(buffer.Array!.Skip(buffer.Offset).Take(message.Count));
+                            totalFrameBytes += message.Count;
+                            if (totalFrameBytes > maxMessageSize)
+                            {
+                                await CloseForOversizedMessageAsync(token);
+                                closedCleanly = true;
+                                return;
+                            }
+
+                            if (message.Count > 0)
+                            {
+                                messageStream.Write(receiveBuffer, 0, message.Count);
+                            }
+
                             break;
                         case WebSocketMessageType.Close:
-                            await _ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Closed by client.", token);
+                            if (_ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
+                            {
+                                await _ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Closed by client.", token);
+                            }
+
+                            closedCleanly = true;
                             _dropped = true;
                             return;
                         case WebSocketMessageType.Binary:
-                            // Handle binary messages if needed
+                            totalFrameBytes += message.Count;
+                            if (totalFrameBytes > maxMessageSize)
+                            {
+                                await CloseForOversizedMessageAsync(token);
+                                closedCleanly = true;
+                                return;
+                            }
+
                             break;
                         default:
                             throw new ArgumentOutOfRangeException();
@@ -86,8 +124,17 @@ public class ObservableWebSocket : AsyncObservable<string>, IConsumer<string>
 
                 } while (!message.EndOfMessage);
 
-                var messageString = Encoding.UTF8.GetString(messageBuffer.ToArray());
-                await BroadcastAsync(messageString);
+                if (message.MessageType == WebSocketMessageType.Text)
+                {
+                    var messageString = Encoding.UTF8.GetString(messageStream.GetBuffer(), 0, (int)messageStream.Length);
+                    await BroadcastAsync(messageString);
+                }
+
+                if (messageStream.Capacity > MaxRetainedBufferCapacity)
+                {
+                    messageStream.Dispose();
+                    messageStream = new MemoryStream();
+                }
 
                 if (_ws.State != WebSocketState.Open)
                 {
@@ -114,7 +161,38 @@ public class ObservableWebSocket : AsyncObservable<string>, IConsumer<string>
         }
         finally
         {
-            DropConnection();
+            messageStream.Dispose();
+            if (closedCleanly)
+            {
+                _dropped = true;
+                RemoveAllListeners();
+            }
+            else
+            {
+                DropConnection();
+            }
+        }
+    }
+
+    private async Task CloseForOversizedMessageAsync(CancellationToken token)
+    {
+        _dropped = true;
+        if (_ws.State != WebSocketState.Open)
+        {
+            return;
+        }
+
+        try
+        {
+            var closeToken = token.IsCancellationRequested ? CancellationToken.None : token;
+            await _ws.CloseOutputAsync(
+                WebSocketCloseStatus.MessageTooBig,
+                "Message exceeds maximum allowed size.",
+                closeToken);
+        }
+        catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or ConnectionAbortedException or ObjectDisposedException)
+        {
+            // Best-effort close frame when the peer has already disconnected.
         }
     }
 
@@ -142,8 +220,20 @@ public class ObservableWebSocket : AsyncObservable<string>, IConsumer<string>
         return Task.CompletedTask;
     }
 
-    public Task Consume(string message)
+    public async Task Consume(string message)
     {
-        return Connected ? Send(message) : Task.CompletedTask;
+        if (!Connected)
+        {
+            return;
+        }
+
+        try
+        {
+            await Send(message);
+        }
+        catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or ConnectionAbortedException)
+        {
+            // Send() has already aborted and dropped this broken connection; isolate sibling subscribers.
+        }
     }
 }

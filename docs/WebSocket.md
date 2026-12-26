@@ -162,3 +162,11 @@ runner.Output
 
 await runner.Run("dotnet", "watch run", ".");
 ```
+
+---
+
+## 🛡️ Message Size Limits & Fault Isolation
+
+- **Bounded incoming frames (`Listen(maxMessageSize, token)`)**: `Listen()` enforces `ObservableWebSocket.DefaultMaxMessageSize` (4 MB) per message using a reusable receive buffer and `MemoryStream` (shrinking retained capacity when it grows past 64 KB). Oversized text or binary frames are closed cleanly with `WebSocketCloseStatus.MessageTooBig` (`1009`) before broadcasting. Call `ws.Listen(maxBytes, token)` to customize the per-connection limit.
+- **Broadcast fault isolation**: Direct `await ws.Send(...)` still aborts broken connections and propagates transport exceptions to the caller. When subscribed as an `IConsumer<string>`, `ObservableWebSocket.Consume` catches transport failures (`WebSocketException`, `OperationCanceledException`, `ConnectionAbortedException`) after `Send()` drops the socket, so one disconnected peer cannot disrupt healthy subscribers or the sender.
+- **General observers**: `AsyncObservable<T>.BroadcastAsync` snapshots observers outside `ObserversEditLock` (allowing re-entrant unsubscribe) and still propagates exceptions via `Task.WhenAll` while ensuring synchronous throws do not starve sibling observers. Use `BroadcastSafelyAsync(value, onError)` when callers want all observer exceptions isolated and reported through a callback.

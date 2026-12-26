@@ -354,6 +354,234 @@ public class WebSocketTests
         Assert.AreEqual(1, transport.SendAttempts);
     }
 
+    [TestMethod]
+    public async Task Listen_InvalidMaxMessageSizeThrows()
+    {
+        using var transport = new FailedTransport(new WebSocketException("unused"));
+        var connection = new ObservableWebSocket(transport);
+        await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(() => connection.Listen(0));
+        await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(() => connection.Listen(-1));
+    }
+
+    [TestMethod]
+    public async Task Listen_RejectsOversizedFragmentedTextMessageWithMessageTooBig()
+    {
+        var port = Network.GetAvailablePort();
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
+        var app = builder.Build();
+        app.UseWebSockets();
+
+        var serverReceived = new List<string>();
+        var serverReceivedLock = new object();
+        var serverListenDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ObservableWebSocket? serverSocket = null;
+
+        app.Use(async (HttpContext context, RequestDelegate _) =>
+        {
+            var ws = await context.AcceptWebSocketClient();
+            serverSocket = ws;
+            ws.Subscribe(msg =>
+            {
+                lock (serverReceivedLock)
+                {
+                    serverReceived.Add(msg);
+                }
+
+                return Task.CompletedTask;
+            });
+
+            await ws.Listen(128, context.RequestAborted);
+            serverListenDone.TrySetResult(ws.Connected);
+        });
+
+        await app.StartAsync();
+        try
+        {
+            using var client = new ClientWebSocket();
+            await client.ConnectAsync(new Uri($"ws://localhost:{port}/"), CancellationToken.None);
+
+            var exactPayload = new string('a', 128);
+            await client.SendAsync(
+                System.Text.Encoding.UTF8.GetBytes(exactPayload),
+                WebSocketMessageType.Text,
+                endOfMessage: true,
+                CancellationToken.None);
+
+            var chunk = System.Text.Encoding.UTF8.GetBytes(new string('b', 96));
+            await client.SendAsync(chunk, WebSocketMessageType.Text, endOfMessage: false, CancellationToken.None);
+            await client.SendAsync(chunk, WebSocketMessageType.Text, endOfMessage: false, CancellationToken.None);
+            await client.SendAsync(chunk, WebSocketMessageType.Text, endOfMessage: true, CancellationToken.None);
+
+            var readBuffer = new byte[256];
+            var closeResult = await client.ReceiveAsync(readBuffer, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.AreEqual(WebSocketMessageType.Close, closeResult.MessageType);
+            Assert.AreEqual(WebSocketCloseStatus.MessageTooBig, closeResult.CloseStatus);
+
+            var serverStillConnected = await serverListenDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsFalse(serverStillConnected);
+            Assert.IsNotNull(serverSocket);
+            Assert.IsFalse(serverSocket.Connected);
+
+            lock (serverReceivedLock)
+            {
+                Assert.HasCount(1, serverReceived);
+                Assert.AreEqual(exactPayload, serverReceived[0]);
+            }
+        }
+        finally
+        {
+            await app.StopAsync();
+        }
+    }
+
+    [TestMethod]
+    public async Task Listen_RejectsOversizedBinaryFragments()
+    {
+        using var transport = new InfiniteBinaryTransport(chunkSize: 1024);
+        var connection = new ObservableWebSocket(transport);
+        var broadcasted = 0;
+        connection.Subscribe(_ =>
+        {
+            Interlocked.Increment(ref broadcasted);
+            return Task.CompletedTask;
+        });
+
+        await connection.Listen(2048).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.AreEqual(0, broadcasted);
+        Assert.IsFalse(connection.Connected);
+        Assert.AreEqual(WebSocketCloseStatus.MessageTooBig, transport.SentCloseStatus);
+        Assert.AreEqual(3, transport.ChunksDelivered);
+    }
+
+    [TestMethod]
+    public async Task ReflectorBroadcast_IsolatesBrokenSubscriberWithoutKillingSenderOrHealthyPeers()
+    {
+        var port = Network.GetAvailablePort();
+        var builder = WebApplication.CreateBuilder();
+        var reflector = new AsyncReflector<string>();
+        builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
+        var app = builder.Build();
+        app.UseWebSockets();
+
+        using var brokenTransport = new FailedTransport(new WebSocketException("Broken peer"));
+        var brokenSubscriber = new ObservableWebSocket(brokenTransport);
+        reflector.Subscribe(brokenSubscriber);
+
+        app.Use(async (HttpContext context, RequestDelegate _) =>
+        {
+            var ws = await context.AcceptWebSocketClient();
+            var outgoing = reflector.Subscribe(ws);
+            var incoming = ws.Subscribe(reflector);
+            try
+            {
+                await ws.Listen(context.RequestAborted);
+            }
+            finally
+            {
+                incoming.Unsubscribe();
+                outgoing.Unsubscribe();
+            }
+        });
+
+        await app.StartAsync();
+        try
+        {
+            var sender = await $"ws://localhost:{port}/".ConnectAsWebSocketServer();
+            var peer = await $"ws://localhost:{port}/".ConnectAsWebSocketServer();
+            var senderMessages = new List<string>();
+            var peerMessages = new List<string>();
+            var firstDelivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var peerSecondDelivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var senderSecondDelivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            sender.Subscribe(msg =>
+            {
+                lock (senderMessages)
+                {
+                    senderMessages.Add(msg);
+                    if (msg == "second") senderSecondDelivered.TrySetResult();
+                }
+
+                return Task.CompletedTask;
+            });
+            peer.Subscribe(msg =>
+            {
+                lock (peerMessages)
+                {
+                    peerMessages.Add(msg);
+                    if (msg == "first") firstDelivered.TrySetResult();
+                    if (msg == "second") peerSecondDelivered.TrySetResult();
+                }
+
+                return Task.CompletedTask;
+            });
+
+            var senderListen = Task.Run(() => sender.Listen());
+            var peerListen = Task.Run(() => peer.Listen());
+
+            await sender.Send("first");
+            await firstDelivered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.IsFalse(brokenSubscriber.Connected);
+            Assert.AreEqual(1, brokenTransport.SendAttempts);
+            Assert.IsTrue(sender.Connected);
+            Assert.IsTrue(peer.Connected);
+
+            await sender.Send("second");
+            await Task.WhenAll(peerSecondDelivered.Task, senderSecondDelivered.Task).WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.AreEqual(1, brokenTransport.SendAttempts);
+            lock (senderMessages)
+            {
+                CollectionAssert.AreEquivalent(new[] { "first", "second" }, senderMessages);
+            }
+
+            lock (peerMessages)
+            {
+                CollectionAssert.AreEquivalent(new[] { "first", "second" }, peerMessages);
+            }
+
+            await sender.Close();
+            await peer.Close();
+            await Task.WhenAll(senderListen, peerListen).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            await app.StopAsync();
+        }
+    }
+
+    private sealed class InfiniteBinaryTransport(int chunkSize) : System.Net.WebSockets.WebSocket
+    {
+        private WebSocketState _state = WebSocketState.Open;
+        public int ChunksDelivered { get; private set; }
+        public WebSocketCloseStatus? SentCloseStatus { get; private set; }
+        public override WebSocketCloseStatus? CloseStatus => SentCloseStatus;
+        public override string? CloseStatusDescription => null;
+        public override WebSocketState State => _state;
+        public override string? SubProtocol => null;
+        public override void Abort() => _state = WebSocketState.Aborted;
+        public override Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken) =>
+            Task.CompletedTask;
+        public override Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken cancellationToken)
+        {
+            ChunksDelivered++;
+            var count = Math.Min(chunkSize, buffer.Count);
+            return Task.FromResult(new WebSocketReceiveResult(count, WebSocketMessageType.Binary, endOfMessage: false));
+        }
+        public override Task CloseAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken) =>
+            CloseOutputAsync(closeStatus, statusDescription, cancellationToken);
+        public override Task CloseOutputAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken)
+        {
+            SentCloseStatus = closeStatus;
+            _state = WebSocketState.CloseSent;
+            return Task.CompletedTask;
+        }
+        public override void Dispose() => Abort();
+    }
+
     private sealed class FailedTransport(Exception failure) : System.Net.WebSockets.WebSocket
     {
         private readonly TaskCompletionSource<WebSocketReceiveResult> _receive = new(TaskCreationOptions.RunContinuationsAsynchronously);
