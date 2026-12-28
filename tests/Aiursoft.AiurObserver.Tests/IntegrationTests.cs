@@ -866,4 +866,70 @@ public class IntegrationTests
         Assert.IsTrue(errors.Contains(syncFailure));
         Assert.IsTrue(errors.Contains(asyncFailure));
     }
+
+    [TestMethod]
+    public async Task CowBroadcast_SingleAndMultiSubscribersAndConcurrentMutations()
+    {
+        var observable = new AsyncObservable<int>();
+        var singleFailure = new InvalidOperationException("single boom");
+        var singleSub = observable.Subscribe(_ => throw singleFailure);
+        var thrown = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => observable.BroadcastAsync(1));
+        Assert.AreSame(singleFailure, thrown);
+        singleSub.Unsubscribe();
+        Assert.AreEqual(0, observable.GetListenerCount());
+
+        var errors = new List<Exception>();
+        var errorsLock = new object();
+        var sub1 = observable.Subscribe(_ => Task.CompletedTask);
+        var sub2 = observable.Subscribe(_ => throw singleFailure);
+        await observable.BroadcastSafelyAsync(2, ex =>
+        {
+            lock (errorsLock)
+            {
+                errors.Add(ex);
+            }
+        });
+        Assert.HasCount(1, errors);
+        sub1.Unsubscribe();
+        sub2.Unsubscribe();
+
+        var received = 0;
+        var cts = new CancellationTokenSource();
+        var token = cts.Token;
+        try
+        {
+            var mutators = Enumerable.Range(0, 4).Select(_ => Task.Run(() =>
+            {
+                for (var i = 0; i < 200; i++)
+                {
+                    var s = observable.Subscribe(_ =>
+                    {
+                        Interlocked.Increment(ref received);
+                        return Task.CompletedTask;
+                    });
+                    Thread.Yield();
+                    s.Unsubscribe();
+                }
+            })).ToArray();
+
+            var broadcasters = Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    await observable.BroadcastAsync(42);
+                    await observable.BroadcastSafelyAsync(42);
+                }
+            })).ToArray();
+
+            await Task.WhenAll(mutators);
+            await cts.CancelAsync();
+            await Task.WhenAll(broadcasters);
+            Assert.AreEqual(0, observable.GetListenerCount());
+            Assert.IsGreaterThanOrEqualTo(0, received);
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
 }

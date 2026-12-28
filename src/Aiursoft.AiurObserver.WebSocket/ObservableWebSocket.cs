@@ -1,4 +1,5 @@
-﻿using System.Net.WebSockets;
+﻿using System.Buffers;
+using System.Net.WebSockets;
 using System.Text;
 using Microsoft.AspNetCore.Connections;
 
@@ -25,8 +26,9 @@ public class ObservableWebSocket : AsyncObservable<string>, IConsumer<string>
         _ws = ws;
     }
     
-    /// <summary>Sends one message; transport failures abort the connection and propagate to the caller.</summary>
-    public async Task Send(string message, CancellationToken token = default)
+    /// <summary>Sends one pre-encoded UTF-8 text frame without re-encoding or copying; transport failures abort the connection and propagate to the caller.</summary>
+    // ReSharper disable once UnusedMember.Global
+    public async Task SendUtf8(ReadOnlyMemory<byte> utf8Message, CancellationToken token = default)
     {
         await _sendLock.WaitAsync(token);
         try
@@ -36,8 +38,7 @@ public class ObservableWebSocket : AsyncObservable<string>, IConsumer<string>
                 throw new WebSocketException("WebSocket is not connected!");
             }
 
-            var buffer = new ArraySegment<byte>(Encoding.UTF8.GetBytes(message));
-            await _ws.SendAsync(buffer, WebSocketMessageType.Text, true, token);
+            await _ws.SendAsync(utf8Message, WebSocketMessageType.Text, endOfMessage: true, token);
         }
         catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or ConnectionAbortedException)
         {
@@ -47,6 +48,27 @@ public class ObservableWebSocket : AsyncObservable<string>, IConsumer<string>
         finally
         {
             _sendLock.Release();
+        }
+    }
+
+    /// <summary>Sends one message; transport failures abort the connection and propagate to the caller.</summary>
+    public async Task Send(string message, CancellationToken token = default)
+    {
+        if (!Connected)
+        {
+            throw new WebSocketException("WebSocket is not connected!");
+        }
+
+        var maxBytes = Encoding.UTF8.GetMaxByteCount(message.Length);
+        var rented = ArrayPool<byte>.Shared.Rent(maxBytes);
+        try
+        {
+            var byteCount = Encoding.UTF8.GetBytes(message, rented);
+            await SendUtf8(new ReadOnlyMemory<byte>(rented, 0, byteCount), token);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
         }
     }
 
@@ -65,18 +87,19 @@ public class ObservableWebSocket : AsyncObservable<string>, IConsumer<string>
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxMessageSize);
 
-        var receiveBuffer = new byte[ReceiveChunkSize];
-        var receiveSegment = new ArraySegment<byte>(receiveBuffer);
-        var messageStream = new MemoryStream();
+        var receiveBuffer = ArrayPool<byte>.Shared.Rent(ReceiveChunkSize);
+        var receiveSegment = new ArraySegment<byte>(receiveBuffer, 0, ReceiveChunkSize);
+        MemoryStream? messageStream = null;
         var closedCleanly = false;
 
         try
         {
             while (true)
             {
-                messageStream.SetLength(0);
+                messageStream?.SetLength(0);
                 long totalFrameBytes = 0;
                 WebSocketReceiveResult message;
+                var usedStream = false;
 
                 do
                 {
@@ -93,9 +116,14 @@ public class ObservableWebSocket : AsyncObservable<string>, IConsumer<string>
                                 return;
                             }
 
-                            if (message.Count > 0)
+                            if (!message.EndOfMessage || usedStream)
                             {
-                                messageStream.Write(receiveBuffer, 0, message.Count);
+                                usedStream = true;
+                                messageStream ??= new MemoryStream(Math.Min(maxMessageSize, ReceiveChunkSize * 2));
+                                if (message.Count > 0)
+                                {
+                                    messageStream.Write(receiveBuffer, 0, message.Count);
+                                }
                             }
 
                             break;
@@ -126,14 +154,25 @@ public class ObservableWebSocket : AsyncObservable<string>, IConsumer<string>
 
                 if (message.MessageType == WebSocketMessageType.Text)
                 {
-                    var messageString = Encoding.UTF8.GetString(messageStream.GetBuffer(), 0, (int)messageStream.Length);
+                    string messageString;
+                    if (!usedStream)
+                    {
+                        messageString = message.Count == 0
+                            ? string.Empty
+                            : Encoding.UTF8.GetString(receiveBuffer, 0, message.Count);
+                    }
+                    else
+                    {
+                        messageString = Encoding.UTF8.GetString(messageStream!.GetBuffer(), 0, (int)messageStream.Length);
+                    }
+
                     await BroadcastAsync(messageString);
                 }
 
-                if (messageStream.Capacity > MaxRetainedBufferCapacity)
+                if (messageStream is { Capacity: > MaxRetainedBufferCapacity })
                 {
                     messageStream.Dispose();
-                    messageStream = new MemoryStream();
+                    messageStream = null;
                 }
 
                 if (_ws.State != WebSocketState.Open)
@@ -161,7 +200,8 @@ public class ObservableWebSocket : AsyncObservable<string>, IConsumer<string>
         }
         finally
         {
-            messageStream.Dispose();
+            messageStream?.Dispose();
+            ArrayPool<byte>.Shared.Return(receiveBuffer);
             if (closedCleanly)
             {
                 _dropped = true;
@@ -200,10 +240,7 @@ public class ObservableWebSocket : AsyncObservable<string>, IConsumer<string>
     public Task Close(CancellationToken token = default)
     {
         _dropped = true;
-        lock (ObserversEditLock)
-        {
-            Observers.Clear();
-        }
+        RemoveAllListeners();
 
         if (_ws.State == WebSocketState.Open)
         {

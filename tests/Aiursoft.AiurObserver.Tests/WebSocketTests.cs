@@ -553,6 +553,79 @@ public class WebSocketTests
         }
     }
 
+    [TestMethod]
+    public async Task SendUtf8AndLazyReceiveStream_HandleEmptySingleMultiFragmentAndClose()
+    {
+        var port = Network.GetAvailablePort();
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
+        var app = builder.Build();
+        app.UseWebSockets();
+
+        var serverReceived = new List<string>();
+        var serverReceivedLock = new object();
+        var expectedCount = 3;
+        var allReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ObservableWebSocket? serverSocket = null;
+
+        app.Use(async (HttpContext context, RequestDelegate _) =>
+        {
+            var ws = await context.AcceptWebSocketClient();
+            serverSocket = ws;
+            ws.Subscribe(msg =>
+            {
+                lock (serverReceivedLock)
+                {
+                    serverReceived.Add(msg);
+                    if (serverReceived.Count >= expectedCount)
+                    {
+                        allReceived.TrySetResult();
+                    }
+                }
+
+                return Task.CompletedTask;
+            });
+
+            await ws.Listen(64 * 1024, context.RequestAborted);
+        });
+
+        await app.StartAsync();
+        try
+        {
+            var client = await $"ws://localhost:{port}/".ConnectAsWebSocketServer();
+            var clientListen = Task.Run(() => client.Listen());
+
+            var sharedUtf8 = System.Text.Encoding.UTF8.GetBytes("你好 AiurObserver 🚀");
+            var largeMultiFragment = new string('x', 12 * 1024);
+
+            await client.Send(string.Empty);
+            await client.SendUtf8(sharedUtf8);
+            await client.SendUtf8(System.Text.Encoding.UTF8.GetBytes(largeMultiFragment));
+
+            await allReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            lock (serverReceivedLock)
+            {
+                Assert.HasCount(3, serverReceived);
+                Assert.AreEqual(string.Empty, serverReceived[0]);
+                Assert.AreEqual("你好 AiurObserver 🚀", serverReceived[1]);
+                Assert.AreEqual(largeMultiFragment, serverReceived[2]);
+            }
+
+            Assert.IsNotNull(serverSocket);
+            Assert.IsGreaterThan(0, serverSocket.GetListenerCount());
+
+            await client.Close();
+            await clientListen.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.AreEqual(0, client.GetListenerCount());
+            await Assert.ThrowsExactlyAsync<WebSocketException>(() => client.SendUtf8(sharedUtf8));
+        }
+        finally
+        {
+            await app.StopAsync();
+        }
+    }
+
     private sealed class InfiniteBinaryTransport(int chunkSize) : System.Net.WebSockets.WebSocket
     {
         private WebSocketState _state = WebSocketState.Open;
