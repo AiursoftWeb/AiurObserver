@@ -4,6 +4,7 @@ public class AsyncObservable<T> : IAsyncObservable<T>
 {
     protected readonly List<IConsumer<T>> Observers = new();
     protected readonly object ObserversEditLock = new();
+    private IConsumer<T>[] _observerSnapshot = [];
 
     public ISubscription Subscribe(IConsumer<T> observer)
     {
@@ -12,6 +13,7 @@ public class AsyncObservable<T> : IAsyncObservable<T>
             if (!Observers.Contains(observer))
             {
                 Observers.Add(observer);
+                Volatile.Write(ref _observerSnapshot, Observers.ToArray());
             }
             else
             {
@@ -25,9 +27,9 @@ public class AsyncObservable<T> : IAsyncObservable<T>
         {
             lock (ObserversEditLock)
             {
-                if (Observers.Contains(observer))
+                if (Observers.Remove(observer))
                 {
-                    if (!Observers.Remove(observer)) throw new Exception("Failed to remove observer.");
+                    Volatile.Write(ref _observerSnapshot, Observers.Count == 0 ? [] : Observers.ToArray());
                 }
             }
         }
@@ -38,14 +40,7 @@ public class AsyncObservable<T> : IAsyncObservable<T>
         lock (ObserversEditLock)
         {
             Observers.Clear();
-        }
-    }
-
-    private IConsumer<T>[] SnapshotObservers()
-    {
-        lock (ObserversEditLock)
-        {
-            return Observers.ToArray();
+            Volatile.Write(ref _observerSnapshot, []);
         }
     }
 
@@ -61,14 +56,11 @@ public class AsyncObservable<T> : IAsyncObservable<T>
         }
     }
 
-    private static async Task InvokeAndIsolateAsync(
-        IConsumer<T> observer,
-        T newEvent,
-        Action<Exception>? onError)
+    private static async Task AwaitAndIsolateAsync(Task task, Action<Exception>? onError)
     {
         try
         {
-            await observer.Consume(newEvent);
+            await task;
         }
         catch (Exception ex)
         {
@@ -78,44 +70,80 @@ public class AsyncObservable<T> : IAsyncObservable<T>
 
     public Task BroadcastAsync(T newEvent)
     {
-        var snapshot = SnapshotObservers();
+        var snapshot = ReadSnapshot();
         if (snapshot.Length == 0)
         {
             return Task.CompletedTask;
         }
 
-        var tasks = new Task[snapshot.Length];
-        for (var i = 0; i < snapshot.Length; i++)
+        if (snapshot.Length == 1)
         {
-            tasks[i] = InvokeObserver(snapshot[i], newEvent);
+            return InvokeObserver(snapshot[0], newEvent);
         }
 
-        return Task.WhenAll(tasks);
+        List<Task>? pending = null;
+        for (var i = 0; i < snapshot.Length; i++)
+        {
+            var task = InvokeObserver(snapshot[i], newEvent);
+            if (!task.IsCompletedSuccessfully)
+            {
+                pending ??= new List<Task>(snapshot.Length - i);
+                pending.Add(task);
+            }
+        }
+
+        if (pending == null)
+        {
+            return Task.CompletedTask;
+        }
+
+        return pending.Count == 1 ? pending[0] : Task.WhenAll(pending);
     }
 
     // ReSharper disable once UnusedMember.Global
     public Task BroadcastSafelyAsync(T newEvent, Action<Exception>? onError = null)
     {
-        var snapshot = SnapshotObservers();
+        var snapshot = ReadSnapshot();
         if (snapshot.Length == 0)
         {
             return Task.CompletedTask;
         }
 
-        var tasks = new Task[snapshot.Length];
+        List<Task>? pending = null;
         for (var i = 0; i < snapshot.Length; i++)
         {
-            tasks[i] = InvokeAndIsolateAsync(snapshot[i], newEvent, onError);
+            Task task;
+            try
+            {
+                task = snapshot[i].Consume(newEvent);
+            }
+            catch (Exception ex)
+            {
+                onError?.Invoke(ex);
+                continue;
+            }
+
+            if (!task.IsCompletedSuccessfully)
+            {
+                pending ??= new List<Task>(snapshot.Length - i);
+                pending.Add(AwaitAndIsolateAsync(task, onError));
+            }
         }
 
-        return Task.WhenAll(tasks);
+        if (pending == null)
+        {
+            return Task.CompletedTask;
+        }
+
+        return pending.Count == 1 ? pending[0] : Task.WhenAll(pending);
     }
 
     public int GetListenerCount()
     {
-        lock (ObserversEditLock)
-        {
-            return Observers.Count;
-        }
+        return ReadSnapshot().Length;
     }
+
+    // Copy-on-write snapshot: writes are serialized by ObserversEditLock; reads are lock-free.
+    // ReSharper disable once InconsistentlySynchronizedField
+    private IConsumer<T>[] ReadSnapshot() => Volatile.Read(ref _observerSnapshot);
 }
